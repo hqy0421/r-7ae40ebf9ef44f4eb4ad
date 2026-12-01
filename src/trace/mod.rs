@@ -3,6 +3,7 @@ use crate::correlate::TimestampSample;
 use crate::elect::{ElectionDecision, ElectionReason};
 use crate::error::{Error, Result};
 use crate::servo::{AdjustmentKind, Estimate, ServoDecision};
+use crate::trigger::{TriggerOutcome, TriggerReceipt, TriggerSpec};
 use crate::types::{ClockDomain, ExchangeKey, LockState, SampleDisposition, SourceId, Timestamp};
 use crate::wire::crc32;
 use std::fs::{File, OpenOptions};
@@ -32,6 +33,7 @@ pub enum TraceEvent {
     Estimate(Estimate),
     Clock(ClockEvidence),
     Marker { code: u16, at_ns: i64, detail: String },
+    Trigger(TriggerReceipt),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -233,14 +235,7 @@ fn encode_event(event: &TraceEvent, version: TraceVersion) -> Result<Vec<u8>> {
         TraceEvent::Clock(evidence) => {
             if version == TraceVersion::V1 { return Err(Error::InvalidData("v1 cannot store clock evidence".into())); }
             out.push(5);
-            out.push(evidence.raw.domain as u8);
-            out.extend_from_slice(&evidence.raw.nanos.to_be_bytes());
-            out.extend_from_slice(&evidence.corrected_ns.to_be_bytes());
-            out.extend_from_slice(&evidence.error_bound_ns.to_be_bytes());
-            out.extend_from_slice(&evidence.estimate_revision.to_be_bytes());
-            out.extend_from_slice(&evidence.source.0);
-            out.extend_from_slice(&evidence.election_epoch.to_be_bytes());
-            out.push(evidence.state.as_u8());
+            put_clock_evidence(&mut out, evidence);
         }
         TraceEvent::Marker { code, at_ns, detail } => {
             out.push(6);
@@ -250,6 +245,15 @@ fn encode_event(event: &TraceEvent, version: TraceVersion) -> Result<Vec<u8>> {
             if bytes.len() > u16::MAX as usize { return Err(Error::InvalidData("marker detail too long".into())); }
             out.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
             out.extend_from_slice(bytes);
+        }
+        TraceEvent::Trigger(receipt) => {
+            if version == TraceVersion::V1 { return Err(Error::InvalidData("v1 cannot store trigger receipts".into())); }
+            out.push(7);
+            out.push(receipt.outcome.as_u8());
+            out.extend_from_slice(&receipt.spec.target_ns.to_be_bytes());
+            out.extend_from_slice(&receipt.spec.deadline_ns.to_be_bytes());
+            out.extend_from_slice(&receipt.lower_bound_ns.to_be_bytes());
+            put_clock_evidence(&mut out, &receipt.decided_at);
         }
     }
     Ok(out)
@@ -290,18 +294,27 @@ fn decode_event(input: &[u8], version: TraceVersion) -> Result<TraceEvent> {
             Ok(TraceEvent::Servo { decision: ServoDecision { disposition, estimate, delay_median_ns, delay_mad_ns } })
         }
         4 => Ok(TraceEvent::Estimate(cursor.estimate()?)),
-        5 => {
-            let domain = ClockDomain::from_u8(cursor.u8()?).ok_or_else(|| Error::InvalidData("clock domain".into()))?;
-            Ok(TraceEvent::Clock(ClockEvidence { raw: Timestamp::new(domain, cursor.i64()?), corrected_ns: cursor.i64()?,
-                error_bound_ns: cursor.u64()?, estimate_revision: cursor.u64()?, source: SourceId(cursor.array::<8>()?),
-                election_epoch: cursor.u64()?, state: LockState::from_u8(cursor.u8()?).ok_or_else(|| Error::InvalidData("lock state".into()))? }))
-        }
+        5 => Ok(TraceEvent::Clock(cursor.clock_evidence()?)),
         6 => {
             let code = cursor.u16()?;
             let at_ns = cursor.i64()?;
             let length = cursor.u16()? as usize;
             let detail = String::from_utf8(cursor.bytes(length)?.to_vec()).map_err(|_| Error::InvalidData("marker utf8".into()))?;
             Ok(TraceEvent::Marker { code, at_ns, detail })
+        }
+        7 => {
+            let outcome = TriggerOutcome::from_u8(cursor.u8()?)
+                .ok_or_else(|| Error::InvalidData("trigger outcome".into()))?;
+            let target_ns = cursor.i64()?;
+            let deadline_ns = cursor.i64()?;
+            let lower_bound_ns = cursor.i64()?;
+            let decided_at = cursor.clock_evidence()?;
+            Ok(TraceEvent::Trigger(TriggerReceipt {
+                spec: TriggerSpec { target_ns, deadline_ns },
+                outcome,
+                decided_at,
+                lower_bound_ns,
+            }))
         }
         _ => Err(Error::InvalidData(format!("unknown trace event {kind}"))),
     }
@@ -310,6 +323,17 @@ fn decode_event(input: &[u8], version: TraceVersion) -> Result<TraceEvent> {
 fn put_optional_source(out: &mut Vec<u8>, source: Option<SourceId>) {
     out.push(source.is_some() as u8);
     if let Some(source) = source { out.extend_from_slice(&source.0); }
+}
+
+fn put_clock_evidence(out: &mut Vec<u8>, evidence: &ClockEvidence) {
+    out.push(evidence.raw.domain as u8);
+    out.extend_from_slice(&evidence.raw.nanos.to_be_bytes());
+    out.extend_from_slice(&evidence.corrected_ns.to_be_bytes());
+    out.extend_from_slice(&evidence.error_bound_ns.to_be_bytes());
+    out.extend_from_slice(&evidence.estimate_revision.to_be_bytes());
+    out.extend_from_slice(&evidence.source.0);
+    out.extend_from_slice(&evidence.election_epoch.to_be_bytes());
+    out.push(evidence.state.as_u8());
 }
 
 fn put_estimate(out: &mut Vec<u8>, estimate: Estimate) {
@@ -340,6 +364,12 @@ impl<'a> Cursor<'a> {
     fn u64(&mut self) -> Result<u64> { Ok(u64::from_be_bytes(self.array()?)) }
     fn i64(&mut self) -> Result<i64> { Ok(i64::from_be_bytes(self.array()?)) }
     fn optional_source(&mut self) -> Result<Option<SourceId>> { Ok(if self.u8()? == 0 { None } else { Some(SourceId(self.array()?)) }) }
+    fn clock_evidence(&mut self) -> Result<ClockEvidence> {
+        let domain = ClockDomain::from_u8(self.u8()?).ok_or_else(|| Error::InvalidData("clock domain".into()))?;
+        Ok(ClockEvidence { raw: Timestamp::new(domain, self.i64()?), corrected_ns: self.i64()?,
+            error_bound_ns: self.u64()?, estimate_revision: self.u64()?, source: SourceId(self.array::<8>()?),
+            election_epoch: self.u64()?, state: LockState::from_u8(self.u8()?).ok_or_else(|| Error::InvalidData("lock state".into()))? })
+    }
     fn estimate(&mut self) -> Result<Estimate> {
         let revision = self.u64()?;
         let source = SourceId(self.array()?);
@@ -397,5 +427,36 @@ mod tests {
         assert_eq!(migrated.key.source, SourceId::from_u64(99));
         assert_eq!(migrated.t1_master_send, 1);
         let _ = std::fs::remove_file(input); let _ = std::fs::remove_file(output);
+    }
+
+    #[test]
+    fn trigger_receipt_round_trips_and_v1_rejects_it() {
+        use crate::trigger::{TriggerOutcome, TriggerReceipt, TriggerSpec};
+        let receipt = TriggerReceipt {
+            spec: TriggerSpec { target_ns: 6_000_000_000, deadline_ns: 20_000_000_000 },
+            outcome: TriggerOutcome::Triggered,
+            decided_at: ClockEvidence {
+                raw: Timestamp::new(ClockDomain::Simulated, 6_000_180_000),
+                corrected_ns: 6_001_360_000,
+                error_bound_ns: 1_200_000,
+                estimate_revision: 6,
+                source: SourceId::from_u64(0x1001),
+                election_epoch: 1,
+                state: LockState::Locked,
+            },
+            lower_bound_ns: 6_000_160_000,
+        };
+        assert!(receipt.verify());
+        let path = temp_path("trigger");
+        let mut writer = TraceWriter::create(&path, TraceVersion::V2).unwrap();
+        writer.append(&TraceEvent::Trigger(receipt.clone())).unwrap();
+        writer.flush_durable().unwrap();
+        let records = TraceReader::open(&path).unwrap().read_all().unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].event, TraceEvent::Trigger(receipt.clone()));
+        let mut v1 = TraceWriter::create(temp_path("trigger-v1"), TraceVersion::V1).unwrap();
+        assert!(v1.append(&TraceEvent::Trigger(receipt)).is_err());
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(v1.path());
     }
 }

@@ -4,6 +4,7 @@ use crate::elect::{ElectionConfig, ElectionDecision, Elector, SourceDataset};
 use crate::error::{Error, Result};
 use crate::servo::{Servo, ServoConfig, ServoDecision};
 use crate::trace::{TraceEvent, TraceVersion, TraceWriter};
+use crate::trigger::{CalibrationTrigger, TriggerReceipt, TriggerSpec, TriggerStatus};
 use crate::types::{ClockDomain, ExchangeKey, SourceId, Timestamp};
 use crate::wire::{ClockQuality, Header, Message};
 use std::path::Path;
@@ -31,12 +32,32 @@ impl SimulatedSource {
 }
 
 #[derive(Clone, Debug)]
+pub struct LabConfig {
+    pub election: ElectionConfig,
+    pub correlator: CorrelatorConfig,
+    pub servo: ServoConfig,
+    pub clock: ClockConfig,
+}
+
+impl Default for LabConfig {
+    fn default() -> Self {
+        Self {
+            election: ElectionConfig { qualify_announces: 2, timeout_multiplier: 3, switch_holdoff_ns: 0 },
+            correlator: CorrelatorConfig::default(),
+            servo: ServoConfig::default(),
+            clock: ClockConfig::default(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct ScenarioReport {
     pub name: String,
     pub elections: Vec<ElectionDecision>,
     pub samples: Vec<TimestampSample>,
     pub servo_decisions: Vec<ServoDecision>,
     pub clock_reads: Vec<ClockEvidence>,
+    pub trigger: Option<TriggerReceipt>,
     pub trace_records: usize,
     pub notes: Vec<String>,
 }
@@ -44,7 +65,7 @@ pub struct ScenarioReport {
 impl ScenarioReport {
     fn new(name: impl Into<String>) -> Self {
         Self { name: name.into(), elections: Vec::new(), samples: Vec::new(), servo_decisions: Vec::new(),
-            clock_reads: Vec::new(), trace_records: 0, notes: Vec::new() }
+            clock_reads: Vec::new(), trigger: None, trace_records: 0, notes: Vec::new() }
     }
 
     pub fn render(&self) -> String {
@@ -62,6 +83,13 @@ impl ScenarioReport {
             output.push_str(&format!("clock corrected_ns={} error_ns={} revision={} state={:?}\n",
                 read.corrected_ns, read.error_bound_ns, read.estimate_revision, read.state));
         }
+        if let Some(receipt) = &self.trigger {
+            output.push_str(&format!(
+                "trigger outcome={:?} target_ns={} deadline_ns={} lower_bound_ns={} corrected_ns={} error_ns={} revision={} source={} epoch={} state={:?}\n",
+                receipt.outcome, receipt.spec.target_ns, receipt.spec.deadline_ns, receipt.lower_bound_ns,
+                receipt.decided_at.corrected_ns, receipt.decided_at.error_bound_ns, receipt.decided_at.estimate_revision,
+                receipt.decided_at.source, receipt.decided_at.election_epoch, receipt.decided_at.state));
+        }
         for note in &self.notes { output.push_str(&format!("note={note}\n")); }
         output
     }
@@ -74,18 +102,24 @@ pub struct Laboratory {
     correlator: Correlator,
     servo: Servo,
     clock: DisciplinedClock,
+    trigger: Option<CalibrationTrigger>,
     trace: Option<TraceWriter>,
 }
 
 impl Laboratory {
     pub fn new(trace_path: Option<&Path>) -> Result<Self> {
+        Self::with_config(LabConfig::default(), trace_path)
+    }
+
+    pub fn with_config(config: LabConfig, trace_path: Option<&Path>) -> Result<Self> {
         Ok(Self {
             domain_number: 7,
             domain: ClockDomain::Simulated,
-            elector: Elector::new(ElectionConfig { qualify_announces: 2, timeout_multiplier: 3, switch_holdoff_ns: 0 }),
-            correlator: Correlator::new(CorrelatorConfig::default()),
-            servo: Servo::new(ServoConfig::default()),
-            clock: DisciplinedClock::new(ClockDomain::Simulated, ClockConfig::default()),
+            elector: Elector::new(config.election),
+            correlator: Correlator::new(config.correlator),
+            servo: Servo::new(config.servo),
+            clock: DisciplinedClock::new(ClockDomain::Simulated, config.clock),
+            trigger: None,
             trace: trace_path.map(|path| TraceWriter::create(path, TraceVersion::V2)).transpose()?,
         })
     }
@@ -93,6 +127,40 @@ impl Laboratory {
     fn append(&mut self, event: TraceEvent, report: &mut ScenarioReport) -> Result<()> {
         if let Some(trace) = &mut self.trace { trace.append(&event)?; report.trace_records += 1; }
         Ok(())
+    }
+
+    /// Arm the calibration-time trigger for this run.  A run supports exactly
+    /// one trigger so the trace can hold exactly one receipt.
+    pub fn arm_trigger(&mut self, spec: TriggerSpec) -> Result<()> {
+        if self.trigger.is_some() { return Err(Error::InvalidData("trigger is already armed".into())); }
+        self.trigger = Some(CalibrationTrigger::new(spec));
+        Ok(())
+    }
+
+    pub fn trigger_status(&self) -> Option<TriggerStatus> {
+        self.trigger.as_ref().map(CalibrationTrigger::status)
+    }
+
+    /// Latch the terminal receipt into the trace on the pending-to-terminal
+    /// edge, so the receipt is persisted exactly once.
+    fn poll_trigger(&mut self, evidence: &ClockEvidence, report: &mut ScenarioReport) -> Result<()> {
+        let Some(trigger) = &mut self.trigger else { return Ok(()) };
+        if let TriggerStatus::Terminal(receipt) = trigger.poll(evidence) {
+            if report.trigger.is_none() {
+                self.append(TraceEvent::Trigger(receipt.clone()), report)?;
+                report.trigger = Some(receipt);
+            }
+        }
+        Ok(())
+    }
+
+    /// Read the disciplined clock, record the evidence, and feed the trigger.
+    pub fn read_clock(&mut self, now_ns: i64, report: &mut ScenarioReport) -> Result<ClockEvidence> {
+        let evidence = self.clock.read(Timestamp::new(self.domain, now_ns))?;
+        report.clock_reads.push(evidence);
+        self.append(TraceEvent::Clock(evidence), report)?;
+        self.poll_trigger(&evidence, report)?;
+        Ok(evidence)
     }
 
     pub fn announce(&mut self, source: SimulatedSource, sequence: u16, now_ns: i64, report: &mut ScenarioReport) -> Result<()> {
@@ -144,9 +212,7 @@ impl Laboratory {
                 if let Some(estimate) = decision.estimate {
                     self.clock.publish(estimate, Timestamp::new(self.domain, t3))?;
                     self.append(TraceEvent::Estimate(estimate), report)?;
-                    let evidence = self.clock.read(Timestamp::new(self.domain, t3.saturating_add(1_000_000)))?;
-                    report.clock_reads.push(evidence);
-                    self.append(TraceEvent::Clock(evidence), report)?;
+                    self.read_clock(t3.saturating_add(1_000_000), report)?;
                 }
             }
         }
@@ -164,7 +230,16 @@ pub fn run_scenario(name: &str, trace_path: Option<&Path>) -> Result<ScenarioRep
         frequency_ppb: 1_200, forward_delay_ns: 80_000, reverse_delay_ns: 120_000 };
     let backup = SimulatedSource { id: SourceId::from_u64(0x2002), priority: 20, phase_offset_ns: -90_000,
         frequency_ppb: -800, forward_delay_ns: 100_000, reverse_delay_ns: 100_000 };
-    let mut lab = Laboratory::new(trace_path)?;
+    let config = match name {
+        // Holdover must widen the error range fast enough to hold the lower
+        // bound below the target until the deadline arrives.
+        "calibration-overdue" => LabConfig {
+            servo: ServoConfig { holdover_base_error_ns: 500_000_000, holdover_drift_ppb: 100_000_000, ..ServoConfig::default() },
+            ..LabConfig::default()
+        },
+        _ => LabConfig::default(),
+    };
+    let mut lab = Laboratory::with_config(config, trace_path)?;
     let mut report = ScenarioReport::new(name);
     for sequence in 1..=2 { lab.announce(primary, sequence, sequence as i64 * 10_000_000, &mut report)?; }
     for sequence in 1..=2 { lab.announce(backup, sequence, 30_000_000 + sequence as i64 * 10_000_000, &mut report)?; }
@@ -190,6 +265,24 @@ pub fn run_scenario(name: &str, trace_path: Option<&Path>) -> Result<ScenarioRep
             for (index, sequence) in [65534u16, 65535, 0, 1, 2, 3, 4].into_iter().enumerate() {
                 lab.exchange(primary, sequence, 1_000_000_000 * (index as i64 + 1), &mut report)?;
             }
+        }
+        "calibration-trigger" => {
+            lab.arm_trigger(TriggerSpec { target_ns: 6_000_000_000, deadline_ns: 20_000_000_000 })?;
+            for sequence in 1..=12 { lab.exchange(primary, sequence, 1_000_000_000 * sequence as i64, &mut report)?; }
+            report.notes.push("trigger fires only once the lower bound of the clock error range reaches the target".into());
+        }
+        "calibration-overdue" => {
+            lab.arm_trigger(TriggerSpec { target_ns: 8_000_000_000, deadline_ns: 8_600_000_000 })?;
+            for sequence in 1..=6 { lab.exchange(primary, sequence, 1_000_000_000 * sequence as i64, &mut report)?; }
+            // The primary expires; holdover widens the error range so the
+            // lower bound stays below the target even though the nominal
+            // corrected clock passes it, and the deadline ends the wait.
+            for step in 0..=12 {
+                let now = 7_000_000_000 + step * 250_000_000;
+                lab.tick(now, &mut report)?;
+                lab.read_clock(now, &mut report)?;
+            }
+            report.notes.push("holdover error growth blocks a premature trigger; the run ends overdue".into());
         }
         other => return Err(Error::InvalidData(format!("unknown scenario {other}"))),
     }
